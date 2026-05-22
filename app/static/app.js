@@ -1,8 +1,11 @@
 /* Turbo Video Downloader — frontend */
 (() => {
   const $ = (id) => document.getElementById(id);
+
+  // ---- DOM refs ----
   const urlInput = $("url");
   const analyzeBtn = $("analyze");
+  const hostBadge = $("hostBadge");
   const connectionsRange = $("connections");
   const connectionsOut = $("connectionsOut");
   const statusEl = $("status");
@@ -14,6 +17,7 @@
   const formatSel = $("format");
   const downloadBtn = $("download");
   const directRow = $("directRow");
+  const directNote = $("directNote");
   const downloadDirectBtn = $("downloadDirect");
   const progressWrap = $("progressWrap");
   const progressBar = $("progressBar");
@@ -22,11 +26,21 @@
   const downloadedEl = $("downloaded");
   const etaEl = $("eta");
   const cancelBtn = $("cancel");
+  const credsForm = $("credsForm");
+  const credsTitle = $("credsTitle");
+  const credsHint = $("credsHint");
+  const credsFields = $("credsFields");
+  const credsSubmit = $("credsSubmit");
+  const credsSave = $("credsSave");
+  const credsForget = $("credsForget");
 
+  // ---- State ----
+  let HOSTS = []; // [{name, domains, fields, hint}]
   let currentInfo = null;
   let activeController = null;
+  let pendingHostName = null; // host name awaiting credentials
 
-  // ----- helpers -----
+  // ---- helpers ----
   const fmtBytes = (n) => {
     if (n == null || isNaN(n)) return "—";
     const u = ["B", "KB", "MB", "GB", "TB"];
@@ -50,26 +64,95 @@
     statusEl.textContent = msg;
   };
   const hideStatus = () => statusEl.classList.add("hidden");
+  const sanitize = (n) =>
+    (n || "video").replace(/[\\/*?:"<>|\r\n\t]+/g, "_").trim() || "video";
 
-  // ----- UI wiring -----
+  // ---- Credential storage (localStorage, per host) ----
+  const credsKey = (host) => `tvd:creds:${host.toLowerCase()}`;
+  const loadCreds = (host) => {
+    try {
+      const raw = localStorage.getItem(credsKey(host));
+      return raw ? JSON.parse(raw) : null;
+    } catch (_) {
+      return null;
+    }
+  };
+  const saveCreds = (host, values) => {
+    try {
+      localStorage.setItem(credsKey(host), JSON.stringify(values));
+    } catch (_) {}
+  };
+  const forgetCreds = (host) => {
+    try {
+      localStorage.removeItem(credsKey(host));
+    } catch (_) {}
+  };
+  const allStoredCredentials = () => {
+    const out = {};
+    for (const h of HOSTS) {
+      const v = loadCreds(h.name);
+      if (v) out[h.name] = v;
+    }
+    return out;
+  };
+
+  // ---- Host detection from URL ----
+  const detectHost = (url) => {
+    try {
+      const u = new URL(url);
+      const host = u.hostname.toLowerCase();
+      for (const h of HOSTS) {
+        if (h.domains.some((d) => host.includes(d))) return h;
+      }
+    } catch (_) {}
+    return null;
+  };
+
+  // ---- UI wiring ----
   connectionsRange.addEventListener("input", () => {
     connectionsOut.textContent = connectionsRange.value;
   });
-
   analyzeBtn.addEventListener("click", () => analyze());
   urlInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") analyze();
   });
+  urlInput.addEventListener("input", () => updateHostBadge());
   downloadBtn.addEventListener("click", () => startDownload());
   downloadDirectBtn.addEventListener("click", () => startDownload());
   cancelBtn.addEventListener("click", () => {
     if (activeController) activeController.abort();
   });
+  credsSubmit.addEventListener("click", () => submitCreds());
+  credsForget.addEventListener("click", () => {
+    if (pendingHostName) {
+      forgetCreds(pendingHostName);
+      showStatus(`Cleared saved credentials for ${pendingHostName}.`, "warn");
+    }
+  });
 
-  // ----- analyze -----
+  // ---- Init: pull host list ----
+  fetch("/api/hosts")
+    .then((r) => r.json())
+    .then((list) => {
+      HOSTS = list;
+      updateHostBadge();
+    })
+    .catch(() => {});
+
+  function updateHostBadge() {
+    const h = detectHost(urlInput.value.trim());
+    if (h) {
+      hostBadge.textContent = `${h.name} link detected`;
+      hostBadge.classList.remove("hidden");
+    } else {
+      hostBadge.classList.add("hidden");
+    }
+  }
+
+  // ---- analyze ----
   async function analyze() {
     const url = urlInput.value.trim();
-    if (!url) return showStatus("Paste a video URL first.", "warn");
+    if (!url) return showStatus("Paste a URL first.", "warn");
 
     resetUi();
     analyzeBtn.disabled = true;
@@ -79,15 +162,24 @@
       const r = await fetch("/api/extract", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({ url, credentials: allStoredCredentials() }),
       });
       const data = await r.json();
       if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
 
+      if (data.kind === "credentials_required") {
+        renderCredsForm(data);
+        return; // wait for user
+      }
+
       currentInfo = data;
       renderMeta(data);
 
-      if (data.kind === "direct") {
+      if (data.kind === "direct" || data.kind === "hosted") {
+        directNote.textContent =
+          data.kind === "hosted"
+            ? `Resolved via ${data.host} premium API — ready to download at full speed.`
+            : "Direct media link detected — ready to download.";
         directRow.classList.remove("hidden");
         hideStatus();
       } else {
@@ -102,6 +194,60 @@
     }
   }
 
+  // ---- Credentials form ----
+  function renderCredsForm(data) {
+    pendingHostName = data.host;
+    credsTitle.textContent = `${data.host} credentials required`;
+    credsHint.textContent = data.hint || "";
+    credsFields.innerHTML = "";
+
+    const saved = loadCreds(data.host) || {};
+    for (const f of data.fields || []) {
+      const wrap = document.createElement("label");
+      wrap.className = "creds-field";
+
+      const lbl = document.createElement("span");
+      lbl.textContent = f.label;
+
+      const inp = document.createElement("input");
+      inp.type = f.type === "password" ? "password" : "text";
+      inp.placeholder = f.placeholder || "";
+      inp.dataset.key = f.key;
+      inp.value = saved[f.key] || "";
+      inp.autocomplete = "off";
+      inp.spellcheck = false;
+
+      wrap.appendChild(lbl);
+      wrap.appendChild(inp);
+      if (f.help) {
+        const help = document.createElement("small");
+        help.textContent = f.help;
+        wrap.appendChild(help);
+      }
+      credsFields.appendChild(wrap);
+    }
+    credsForm.classList.remove("hidden");
+    hideStatus();
+    // Focus first empty field for fast entry.
+    const first = credsFields.querySelector('input:not([value]):not([data-key="twofa"])') ||
+                  credsFields.querySelector("input");
+    if (first) first.focus();
+  }
+
+  async function submitCreds() {
+    if (!pendingHostName) return;
+    const inputs = credsFields.querySelectorAll("input[data-key]");
+    const values = {};
+    for (const i of inputs) {
+      if (i.value) values[i.dataset.key] = i.value;
+    }
+    if (credsSave.checked) saveCreds(pendingHostName, values);
+    credsForm.classList.add("hidden");
+    pendingHostName = null;
+    await analyze();
+  }
+
+  // ---- meta + formats render ----
   function renderMeta(info) {
     if (info.thumbnail) {
       thumbEl.src = info.thumbnail;
@@ -110,10 +256,12 @@
       thumbEl.removeAttribute("src");
       thumbEl.style.display = "none";
     }
-    metaTitle.textContent = info.title || "Untitled";
+    metaTitle.textContent = info.title || info.filename_base || "Untitled";
     const bits = [];
+    if (info.host) bits.push(info.host);
     if (info.uploader) bits.push(info.uploader);
     if (info.duration) bits.push(fmtTime(info.duration));
+    if (info.size) bits.push(fmtBytes(info.size));
     if (info.kind === "direct") bits.push("direct media");
     metaSub.textContent = bits.join(" · ");
     metaEl.classList.remove("hidden");
@@ -133,9 +281,10 @@
       const size = f.filesize ? ` · ${fmtBytes(f.filesize)}` : "";
       const note = f.is_manifest ? " · HLS/DASH (slower)" : "";
       const opt = document.createElement("option");
-      opt.value = f.format_id || "";
-      opt.textContent = `${f.label} · ${f.ext}${size}${note}`;
+      opt.value = f.ticket || "";
+      opt.dataset.ext = f.ext || "mp4";
       opt.dataset.isManifest = f.is_manifest ? "1" : "0";
+      opt.textContent = `${f.label} · ${f.ext}${size}${note}`;
       formatSel.appendChild(opt);
     }
   }
@@ -145,41 +294,44 @@
     formatsEl.classList.add("hidden");
     directRow.classList.add("hidden");
     progressWrap.classList.add("hidden");
+    credsForm.classList.add("hidden");
+    pendingHostName = null;
     hideStatus();
     currentInfo = null;
   }
 
-  // ----- download with live speed -----
+  // ---- download with live speed ----
   async function startDownload() {
     if (!currentInfo) return;
-    const url = currentInfo.webpage_url || urlInput.value.trim();
 
-    let formatId = "";
-    let filename = currentInfo.filename_base || "video";
-    let ext = currentInfo.ext;
+    let ticket = "";
+    let ext = currentInfo.ext || "mp4";
 
     if (currentInfo.kind === "extracted") {
       const opt = formatSel.options[formatSel.selectedIndex];
-      formatId = opt?.value || "";
+      ticket = opt?.value || "";
+      ext = opt?.dataset.ext || ext;
       if (opt?.dataset.isManifest === "1") {
         return showStatus(
           "That format is an HLS/DASH stream. Pick a progressive (MP4) quality if available.",
           "warn"
         );
       }
-      const fmt = (currentInfo.formats || []).find(
-        (f) => String(f.format_id) === String(formatId)
-      );
-      ext = fmt?.ext || ext;
+    } else {
+      ticket = currentInfo.ticket || "";
+    }
+    if (!ticket) {
+      return showStatus("No download ticket — please re-analyze.", "error");
     }
 
-    const finalName = `${sanitize(filename)}.${ext || "mp4"}`;
+    const baseName = currentInfo.filename_base || "video";
+    const finalName = `${sanitize(baseName)}.${ext}`;
     const params = new URLSearchParams({
-      url,
-      filename: filename || "video",
+      ticket,
+      filename: baseName,
+      ext,
       connections: connectionsRange.value,
     });
-    if (formatId) params.set("format_id", formatId);
 
     progressWrap.classList.remove("hidden");
     setProgress(0, 0, null, 0);
@@ -223,13 +375,12 @@
         const dt = (now - lastTick) / 1000;
         if (dt >= 0.25) {
           const instBps = (received - lastBytes) / dt;
-          // EMA smoothing
-          smoothedBps = smoothedBps === 0 ? instBps : smoothedBps * 0.7 + instBps * 0.3;
+          smoothedBps =
+            smoothedBps === 0 ? instBps : smoothedBps * 0.7 + instBps * 0.3;
           lastTick = now;
           lastBytes = received;
-          const eta = total > 0 && smoothedBps > 0
-            ? (total - received) / smoothedBps
-            : NaN;
+          const eta =
+            total > 0 && smoothedBps > 0 ? (total - received) / smoothedBps : NaN;
           setProgress(
             total > 0 ? received / total : 0,
             received,
@@ -240,12 +391,10 @@
         }
       }
 
-      // Final stats.
       const totalSec = (performance.now() - t0) / 1000;
       const avgBps = totalSec > 0 ? received / totalSec : 0;
       setProgress(1, received, total || received, avgBps, 0);
 
-      // Save the file.
       const blob = new Blob(chunks);
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
@@ -282,9 +431,5 @@
       ? `${fmtBytes(received)} / ${fmtBytes(total)}`
       : fmtBytes(received);
     etaEl.textContent = total && eta != null ? fmtTime(eta) : "--:--";
-  }
-
-  function sanitize(name) {
-    return (name || "video").replace(/[\\/*?:"<>|\r\n\t]+/g, "_").trim() || "video";
   }
 })();

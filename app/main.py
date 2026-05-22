@@ -3,15 +3,28 @@
 Routes
 ------
 GET  /                    → serves the SPA (static/index.html)
-POST /api/extract         → { url } → format list / direct-link marker
-GET  /api/download        → streams the chosen format with parallel chunking
+POST /api/extract         → { url, credentials? } → resolved info + tickets
+GET  /api/download        → ticket=...  →  streams the file with parallel chunking
 GET  /api/health          → liveness probe
+
+Tickets
+-------
+`/api/extract` resolves a URL into one or more "downloadable formats" — each
+gets an opaque ticket. The browser only ever sees the ticket; the actual
+direct URL, request headers and referer live server-side. This means
+credentials a user supplied to extract a Rapidgator/k2s/1fichier URL never
+travel through the download endpoint.
+
+Tickets expire after `TICKET_TTL_SECONDS`. Expired entries are pruned
+lazily on every issue.
 """
 from __future__ import annotations
 
 import logging
 import os
 import re
+import secrets
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -22,6 +35,7 @@ from pydantic import BaseModel, Field
 
 from . import extractor as extractor_mod
 from .downloader import DEFAULT_CONNECTIONS, MAX_CONNECTIONS, stream_download
+from .hosts import HOSTS
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -29,19 +43,57 @@ logging.basicConfig(
 )
 log = logging.getLogger("app")
 
-app = FastAPI(title="Turbo Video Downloader", version="1.0.0")
+app = FastAPI(title="Turbo Video Downloader", version="1.1.0")
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 
 
-# ----------------------------- Models -------------------------------------- #
+# ----------------------------- Tickets ------------------------------------ #
+
+TICKET_TTL_SECONDS = 60 * 60  # 1 hour
+_TICKETS: dict[str, dict[str, Any]] = {}
+
+
+def _prune_tickets() -> None:
+    now = time.time()
+    expired = [k for k, v in _TICKETS.items() if v["expires"] < now]
+    for k in expired:
+        _TICKETS.pop(k, None)
+
+
+def _issue_ticket(resolved: dict[str, Any]) -> str:
+    """resolved = {url, headers, referer}"""
+    _prune_tickets()
+    tid = secrets.token_urlsafe(18)
+    _TICKETS[tid] = {
+        "url": resolved.get("url"),
+        "headers": dict(resolved.get("headers") or {}),
+        "referer": resolved.get("referer"),
+        "expires": time.time() + TICKET_TTL_SECONDS,
+    }
+    return tid
+
+
+def _redeem_ticket(tid: str) -> dict[str, Any] | None:
+    t = _TICKETS.get(tid)
+    if not t:
+        return None
+    if t["expires"] < time.time():
+        _TICKETS.pop(tid, None)
+        return None
+    return t
+
+
+# ----------------------------- Models ------------------------------------- #
 
 
 class ExtractRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=4096)
+    # Map: host NAME (case-insensitive) -> { field_key: value, ... }
+    credentials: dict[str, dict[str, str]] | None = None
 
 
-# ----------------------------- Helpers ------------------------------------- #
+# ----------------------------- Helpers ------------------------------------ #
 
 
 _FILENAME_SAFE_RE = re.compile(r'[\\/*?:"<>|\r\n\t]+')
@@ -53,7 +105,6 @@ def _safe_filename(name: str, ext: str | None) -> str:
         name = "video"
     if ext and not name.lower().endswith("." + ext.lower()):
         name = f"{name}.{ext}"
-    # Cap length — some filesystems hate >255 byte names.
     if len(name.encode("utf-8")) > 200:
         stem, _, e = name.rpartition(".")
         name = (stem[:180] + "." + e) if e else stem[:200]
@@ -61,8 +112,6 @@ def _safe_filename(name: str, ext: str | None) -> str:
 
 
 def _content_disposition(filename: str) -> str:
-    """RFC 5987 encoded Content-Disposition that handles unicode filenames."""
-    # ASCII fallback for ancient clients.
     ascii_fallback = filename.encode("ascii", "ignore").decode("ascii") or "video"
     quoted = quote(filename, safe="")
     return (
@@ -70,36 +119,63 @@ def _content_disposition(filename: str) -> str:
     )
 
 
-def _find_format(formats: list[dict[str, Any]], format_id: str | None):
-    if not formats:
-        return None
-    if format_id:
-        for f in formats:
-            if str(f.get("format_id")) == str(format_id):
-                return f
-    # Fall back to the highest-ranked format (already sorted by extractor).
-    return formats[0]
+def _attach_ticket(item: dict[str, Any]) -> None:
+    """Replace `_resolved` with a public-safe `ticket` id, in place."""
+    resolved = item.pop("_resolved", None)
+    if resolved and resolved.get("url"):
+        item["ticket"] = _issue_ticket(resolved)
 
 
-# ------------------------------ Routes ------------------------------------- #
+def _public_extract_payload(info: dict[str, Any]) -> dict[str, Any]:
+    """Strip server-only `_resolved` fields and replace them with tickets."""
+    info = dict(info)  # shallow copy
+    if info.get("kind") in ("direct", "hosted"):
+        _attach_ticket(info)
+    elif info.get("kind") == "extracted":
+        out_formats = []
+        for fmt in info.get("formats") or []:
+            f = dict(fmt)
+            _attach_ticket(f)
+            out_formats.append(f)
+        info["formats"] = out_formats
+    return info
+
+
+# ------------------------------ Routes ------------------------------------ #
 
 
 @app.get("/api/health")
 async def health() -> dict[str, str]:
-    return {"status": "ok"}
+    return {"status": "ok", "tickets": str(len(_TICKETS))}
+
+
+@app.get("/api/hosts")
+async def list_hosts() -> JSONResponse:
+    """Tells the frontend which file hosts are supported and what creds they need."""
+    return JSONResponse(
+        [
+            {
+                "name": h.NAME,
+                "domains": list(h.DOMAINS),
+                "fields": h.cred_fields(),
+                "hint": h.HINT,
+            }
+            for h in HOSTS
+        ]
+    )
 
 
 @app.post("/api/extract")
 async def api_extract(req: ExtractRequest) -> JSONResponse:
     try:
-        info = await extractor_mod.extract(req.url)
-        return JSONResponse(info)
+        info = await extractor_mod.extract(req.url, req.credentials)
+        public = _public_extract_payload(info)
+        return JSONResponse(public)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:  # noqa: BLE001
         log.exception("extract failed")
         msg = str(e) or "Failed to extract video info."
-        # Heuristic mapping for common user-facing problems.
         low = msg.lower()
         if "geo" in low or "country" in low:
             hint = "This video appears to be geo-blocked at the source."
@@ -108,7 +184,10 @@ async def api_extract(req: ExtractRequest) -> JSONResponse:
         elif "sign in" in low or "login" in low:
             hint = "The source requires a login that this app cannot perform."
         elif "unsupported url" in low:
-            hint = "This URL isn't supported by the extractor."
+            hint = (
+                "This URL isn't supported. Rapidgator/Keep2Share/1fichier "
+                "links require premium credentials — the UI will prompt you."
+            )
         else:
             hint = "Could not parse this URL."
         raise HTTPException(status_code=422, detail=f"{hint} ({msg})")
@@ -116,47 +195,23 @@ async def api_extract(req: ExtractRequest) -> JSONResponse:
 
 @app.get("/api/download")
 async def api_download(
-    url: str = Query(..., min_length=1, max_length=4096),
-    format_id: str | None = Query(None, max_length=128),
+    ticket: str = Query(..., min_length=8, max_length=64),
     filename: str | None = Query(None, max_length=255),
+    ext: str | None = Query(None, max_length=16),
     connections: int = Query(DEFAULT_CONNECTIONS, ge=1, le=MAX_CONNECTIONS),
 ) -> StreamingResponse:
-    # 1. Resolve the actual media URL + headers.
-    try:
-        info = await extractor_mod.extract(url)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:  # noqa: BLE001
-        log.exception("extract during download failed")
-        raise HTTPException(status_code=422, detail=f"Could not resolve URL: {e}")
+    t = _redeem_ticket(ticket)
+    if not t:
+        raise HTTPException(
+            status_code=410, detail="Download ticket expired — analyze the URL again."
+        )
 
-    if info.get("kind") == "direct":
-        media_url = info["webpage_url"]
-        ext = info.get("ext") or "mp4"
-        base = filename or info.get("filename_base") or "video"
-        out_name = _safe_filename(base, ext)
-        extra_headers: dict[str, str] = {}
-        referer: str | None = None
-    else:
-        fmt = _find_format(info.get("formats") or [], format_id)
-        if not fmt:
-            raise HTTPException(status_code=404, detail="No matching format.")
-        if fmt.get("is_manifest"):
-            raise HTTPException(
-                status_code=501,
-                detail=(
-                    "This format is an HLS/DASH manifest. Pick a non-manifest "
-                    "quality (e.g. a progressive MP4) from the list."
-                ),
-            )
-        media_url = fmt["url"]
-        ext = fmt.get("ext") or "mp4"
-        base = filename or info.get("filename_base") or "video"
-        out_name = _safe_filename(base, ext)
-        extra_headers = dict(fmt.get("http_headers") or {})
-        referer = info.get("webpage_url") or url
+    media_url = t["url"]
+    extra_headers = dict(t.get("headers") or {})
+    referer = t.get("referer")
 
-    # 2. Kick off the parallel streaming download.
+    out_name = _safe_filename(filename or "video", ext)
+
     try:
         gen, total_size, content_type = await stream_download(
             media_url,
@@ -171,7 +226,7 @@ async def api_download(
     headers = {
         "Content-Disposition": _content_disposition(out_name),
         "Cache-Control": "no-store",
-        "X-Accel-Buffering": "no",  # disable proxy buffering if any
+        "X-Accel-Buffering": "no",
     }
     if total_size is not None:
         headers["Content-Length"] = str(total_size)
@@ -180,7 +235,7 @@ async def api_download(
     return StreamingResponse(gen, media_type=media_type, headers=headers)
 
 
-# ----------------------------- Static SPA ---------------------------------- #
+# ----------------------------- Static SPA --------------------------------- #
 
 
 @app.get("/")

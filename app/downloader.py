@@ -96,27 +96,46 @@ def _build_headers(extra: dict | None, referer: str | None) -> dict:
 async def probe(
     session: aiohttp.ClientSession, url: str, headers: dict
 ) -> ProbeResult:
-    """HEAD first; if HEAD is unsupported, try a 1-byte ranged GET."""
+    """HEAD first; if HEAD doesn't *definitively* answer Range support, do a
+    ranged GET probe to verify. Many origins support Range on GET but omit
+    the `Accept-Ranges` header from HEAD, so we cannot rely on HEAD alone.
+    """
+    head_total: int | None = None
+    head_accepts: bool | None = None  # None = "unknown"
+    head_ct: str | None = None
+    final_url = url
+
     try:
         async with session.head(url, headers=headers, allow_redirects=True) as r:
             if r.status < 400:
                 cl = r.headers.get("Content-Length")
-                ar = r.headers.get("Accept-Ranges", "").lower()
-                return ProbeResult(
-                    total_size=int(cl) if cl and cl.isdigit() else None,
-                    accepts_range=(ar == "bytes"),
-                    content_type=r.headers.get("Content-Type"),
-                    final_url=str(r.url),
-                )
+                head_total = int(cl) if cl and cl.isdigit() else None
+                ar = r.headers.get("Accept-Ranges", "").lower().strip()
+                if ar == "bytes":
+                    head_accepts = True
+                elif ar in ("none",):
+                    head_accepts = False
+                # otherwise leave as None (header absent → unknown)
+                head_ct = r.headers.get("Content-Type")
+                final_url = str(r.url)
     except Exception as e:
-        log.debug("HEAD failed (%s); falling back to ranged GET probe", e)
+        log.debug("HEAD failed (%s); will probe with ranged GET", e)
 
-    # Fallback probe: ranged GET for byte 0 — tells us if Range is supported
-    # AND yields Content-Range with the total size.
+    # HEAD said yes and gave us a size — we're done.
+    if head_accepts is True and head_total is not None:
+        return ProbeResult(head_total, True, head_ct, final_url)
+
+    # HEAD said no — trust it and skip the ranged probe.
+    if head_accepts is False:
+        return ProbeResult(head_total, False, head_ct, final_url)
+
+    # Unknown or HEAD failed: do a 1-byte ranged GET. A 206 response is the
+    # definitive proof that Range works; the Content-Range header gives us
+    # the total size for free.
     h = dict(headers)
     h["Range"] = "bytes=0-0"
     async with session.get(url, headers=h, allow_redirects=True) as r:
-        total: int | None = None
+        total: int | None = head_total
         accepts = False
         if r.status == 206:
             accepts = True
@@ -129,12 +148,12 @@ async def probe(
             cl = r.headers.get("Content-Length")
             if cl and cl.isdigit():
                 total = int(cl)
-        # Drain the 1 byte body.
+        # Drain the tiny body so the connection can be reused.
         await r.read()
         return ProbeResult(
             total_size=total,
             accepts_range=accepts,
-            content_type=r.headers.get("Content-Type"),
+            content_type=r.headers.get("Content-Type") or head_ct,
             final_url=str(r.url),
         )
 
