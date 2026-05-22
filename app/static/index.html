@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Turbo Video Downloader</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="hero">
+      <div class="logo">TVD</div>
+      <h1>Turbo Video Downloader</h1>
+      <p class="tag">
+        Multi-connection parallel chunked downloads &mdash; max throughput, every time.
+      </p>
+    </header>
+
+    <section class="card">
+      <label for="url" class="label">Video / file URL</label>
+      <div class="url-row">
+        <input
+          id="url"
+          type="url"
+          placeholder="YouTube, direct .mp4, Rapidgator, Keep2Share, 1fichier&hellip;"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button id="analyze" class="primary">Analyze</button>
+      </div>
+      <div id="hostBadge" class="host-badge hidden"></div>
+
+      <div class="options">
+        <label class="opt">
+          <span>Connections</span>
+          <input id="connections" type="range" min="1" max="16" value="8" />
+          <output id="connectionsOut">8</output>
+        </label>
+      </div>
+
+      <!-- Credentials form, shown only when a host needs auth -->
+      <div id="credsForm" class="creds hidden">
+        <div class="creds-head">
+          <span id="credsTitle">Credentials required</span>
+          <button id="credsForget" class="link" type="button">forget saved</button>
+        </div>
+        <p id="credsHint" class="creds-hint"></p>
+        <div id="credsFields" class="creds-fields"></div>
+        <div class="creds-actions">
+          <label class="creds-remember">
+            <input id="credsSave" type="checkbox" checked />
+            <span>Remember on this device</span>
+          </label>
+          <button id="credsSubmit" class="primary">Save &amp; analyze</button>
+        </div>
+      </div>
+
+      <div id="status" class="status hidden"></div>
+
+      <div id="meta" class="meta hidden">
+        <img id="thumb" alt="" />
+        <div class="meta-text">
+          <div class="meta-title" id="metaTitle"></div>
+          <div class="meta-sub" id="metaSub"></div>
+        </div>
+      </div>
+
+      <div id="formats" class="formats hidden">
+        <label for="format" class="label">Quality</label>
+        <select id="format"></select>
+        <button id="download" class="primary">Download</button>
+      </div>
+
+      <div id="directRow" class="direct hidden">
+        <p id="directNote">Direct media link detected &mdash; ready to download.</p>
+        <button id="downloadDirect" class="primary">Download</button>
+      </div>
+
+      <div id="progressWrap" class="progress hidden">
+        <div class="progress-bar">
+          <div id="progressBar" class="progress-fill"></div>
+        </div>
+        <div class="progress-stats">
+          <span id="pct">0%</span>
+          <span id="speed">0 MB/s</span>
+          <span id="downloaded">0 MB</span>
+          <span id="eta">--:--</span>
+        </div>
+        <button id="cancel" class="secondary">Cancel</button>
+      </div>
+    </section>
+
+    <section class="card features">
+      <h2>How it goes faster</h2>
+      <ul>
+        <li><strong>Parallel ranged GETs</strong> &mdash; aggregates bandwidth across many connections.</li>
+        <li><strong>4 MiB chunks</strong> &mdash; tuned for steady worker utilization.</li>
+        <li><strong>Streaming proxy</strong> &mdash; bytes flow straight from origin &rarr; server &rarr; browser.</li>
+        <li><strong>File hosts</strong> (Rapidgator / Keep2Share / 1fichier) &mdash; resolved via the official premium API to a direct, range-capable URL, then handed to the parallel downloader. <span class="muted">(Free-tier throttling is set by the host and cannot be lifted client-side.)</span></li>
+        <li><strong>Auto-fallback</strong> &mdash; single-stream when origin doesn't support Range.</li>
+        <li><strong>Per-chunk retries</strong> &mdash; transient failures don't reset progress.</li>
+      </ul>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
